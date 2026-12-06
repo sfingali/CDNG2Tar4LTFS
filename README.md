@@ -6,10 +6,19 @@ A small PySide6 desktop utility that scans a root directory for folders of Cinem
 
 - GUI workflow for selecting the root directory and reviewing detected CDNG folders.
 - Sequential TAR creation with deterministic settings (`POSIX` format, 64 KiB blocking factor, no compression) suited for LTFS workflows.
-- File-name validation to catch LTFS-incompatible characters or overly long paths before archiving.
+- Atomic TAR generation via temporary `.part` files renamed on completion and validation.
+- LTFS path sanitization and length validation on relative archive paths (`arcname`).
 - Automatic archive verification immediately after creation.
-- Two JPEG screenshots are extracted per CDNG sequence (first and middle frame) and saved in the parent folder above the sequence.
-- Progress log inside the GUI for long-running jobs.
+- Two JPEG screenshots are extracted per CDNG sequence (first and middle frame, discovered recursively) and saved in the parent folder above the sequence.
+- Progress log inside the GUI for long-running jobs, with clean worker thread shutdown on window close.
+
+## Install (pip)
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
 ## Conda environment
 
@@ -38,6 +47,14 @@ python cdng_tar_gui.py
 
 - POSIX/PAX format without compression or GNU extensions.
 - 64 KiB (blocking factor 128) buffered writes for smooth tape streaming.
-- Symlinks are dereferenced; only real files are stored.
-- Forbidden LTFS characters and whitespace issues are detected before archive creation.
-- Post-write validation ensures members can be read sequentially.
+- Symlinks are skipped (`dereference=False`); only real regular files are stored.
+- Directory names and relative archive paths (`arcname`) are sanitized for LTFS compatibility (forbidden characters, backslashes, control characters, and leading/trailing whitespace) and validated against LTFS length limits.
+- Archives are written atomically to a `.part` file and renamed only after validation succeeds.
+
+## Tests
+
+Run the offline unit test suite (mocks GUI/rawpy dependencies if not installed):
+
+```bash
+pytest -v tests
+```

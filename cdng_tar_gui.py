@@ -3,14 +3,14 @@ from __future__ import annotations
 
 import os
 import tarfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List
 
 import numpy as np
 import rawpy
 from PIL import Image
-from PySide6.QtCore import QObject, QThread, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -24,8 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-
-FORBIDDEN_CHARS = set(':*?"<>|')
+FORBIDDEN_CHARS = set(':*?"<>|\\/')
 MAX_PATH_LENGTH = 200
 SCREENSHOT_SUFFIXES = ("screenshot1", "screenshot2")
 
@@ -34,31 +33,68 @@ SCREENSHOT_SUFFIXES = ("screenshot1", "screenshot2")
 class PackResult:
     directory: Path
     tar_path: Path
-    screenshots: List[Path]
+    screenshots: list[Path]
 
 
-def find_cdng_directories(root: Path) -> List[Path]:
+def sanitize_ltfs_component(name: str) -> str:
+    """Sanitize a single path component for LTFS compatibility."""
+    stripped = name.strip()
+    sanitized_chars: list[str] = []
+    for char in stripped:
+        if char in FORBIDDEN_CHARS or ord(char) < 32 or ord(char) == 127:
+            sanitized_chars.append("_")
+        else:
+            sanitized_chars.append(char)
+    cleaned = "".join(sanitized_chars).strip()
+    if cleaned in ("", ".", ".."):
+        raise ValueError(f"Invalid LTFS path component: {name!r}")
+    return cleaned
+
+
+def sanitize_arcname(relative_path: Path | str, max_length: int = MAX_PATH_LENGTH) -> str:
+    """Build and validate a POSIX LTFS-safe TAR arcname from a relative path."""
+    if isinstance(relative_path, Path):
+        if relative_path.is_absolute():
+            raise ValueError(f"TAR arcname must be relative: {relative_path}")
+        raw_parts = [part for part in relative_path.parts if part not in ("", ".")]
+    else:
+        stripped = relative_path.lstrip()
+        if stripped.startswith("/") or os.path.isabs(stripped):
+            raise ValueError(f"TAR arcname must be relative: {relative_path}")
+        raw_parts = [part for part in relative_path.split("/") if part not in ("", ".")]
+
+    if not raw_parts:
+        raise ValueError("TAR arcname cannot be empty")
+
+    safe_parts = [sanitize_ltfs_component(part) for part in raw_parts]
+    arcname = "/".join(safe_parts)
+    if len(arcname) > max_length:
+        raise ValueError(f"TAR arcname exceeds {max_length} characters: {arcname}")
+    return arcname
+
+
+def find_cdng_directories(root: Path) -> list[Path]:
     """Return sub-directories that contain at least one .dng file."""
-    directories: List[Path] = []
+    directories: list[Path] = []
     for entry in sorted(root.iterdir()):
-        if not entry.is_dir():
+        if entry.is_symlink() or not entry.is_dir():
             continue
         for child in entry.rglob("*"):
-            if child.is_file() and child.suffix.lower() == ".dng":
+            if not child.is_symlink() and child.is_file() and child.suffix.lower() == ".dng":
                 directories.append(entry)
                 break
     return directories
 
 
-def ensure_safe_path(path: Path) -> None:
-    """Validate path for LTFS compatibility."""
-    relative = path.name
-    if len(str(path)) > MAX_PATH_LENGTH:
-        raise ValueError(f"Path exceeds {MAX_PATH_LENGTH} characters: {path}")
-    if relative != relative.strip():
-        raise ValueError(f"Path has leading/trailing spaces: {path}")
-    if any(char in FORBIDDEN_CHARS for char in relative):
-        raise ValueError(f"Path contains forbidden characters: {path}")
+def ensure_safe_path(path: Path, base: Path | None = None) -> str:
+    """Validate and return an LTFS-safe relative arcname for *path*."""
+    if base is not None:
+        rel = path.relative_to(base)
+    elif path.is_absolute():
+        rel = Path(path.name)
+    else:
+        rel = path
+    return sanitize_arcname(rel)
 
 
 class TarPackager(QObject):
@@ -73,10 +109,19 @@ class TarPackager(QObject):
 
     def run(self) -> None:
         try:
-            results = []
+            results: list[PackResult] = []
             for directory in self.directories:
+                current_thread = QThread.currentThread()
+                if current_thread is not None and current_thread.isInterruptionRequested():
+                    self.progress.emit("Packing cancelled.")
+                    break
+
+                safe_dir_name = sanitize_ltfs_component(directory.name)
+                if len(f"{safe_dir_name}.tar") > MAX_PATH_LENGTH:
+                    raise ValueError(f"Output TAR filename exceeds {MAX_PATH_LENGTH} characters: {safe_dir_name}.tar")
+
                 self.progress.emit(f"Packing {directory.name}...")
-                tar_path = self.output_root / f"{directory.name}.tar"
+                tar_path = self.output_root / f"{safe_dir_name}.tar"
                 self._pack_directory(directory, tar_path)
 
                 self.progress.emit(f"Capturing screenshots for {directory.name}...")
@@ -90,41 +135,61 @@ class TarPackager(QObject):
                 )
                 self.progress.emit(f"Completed {tar_path.name}")
             self.completed.emit(results)
-        except Exception as exc:  # pragma: no cover - surface via GUI
+        except Exception as exc:  # noqa: BLE001  # pragma: no cover - surface via GUI
             self.failed.emit(str(exc))
 
     def _pack_directory(self, directory: Path, tar_path: Path) -> None:
-        with tarfile.open(
-            tar_path,
-            mode="w",
-            format=tarfile.PAX_FORMAT,
-            dereference=True,
-            bufsize=tarfile.RECORDSIZE * 128,
-        ) as tar:
-            for path in sorted(directory.rglob("*")):
-                if path.is_dir():
-                    ensure_safe_path(path)
-                    continue
-                if path.is_symlink() or not path.is_file():
-                    continue
-                ensure_safe_path(path)
-                arcname = path.relative_to(directory.parent)
-                tar.add(path, arcname=str(arcname), recursive=False)
+        tar_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = tar_path.with_name(f".{tar_path.name}.part")
+        safe_root = sanitize_ltfs_component(directory.name)
+        seen_arcnames: set[str] = set()
 
-    def _capture_screenshots(self, directory: Path) -> List[Path]:
-        dng_files = sorted(path for path in directory.iterdir() if path.is_file() and path.suffix.lower() == ".dng")
+        try:
+            with tarfile.open(
+                tmp_path,
+                mode="w",
+                format=tarfile.PAX_FORMAT,
+                dereference=False,
+                bufsize=tarfile.RECORDSIZE * 128,
+            ) as tar:
+                for path in sorted(directory.rglob("*")):
+                    if path.is_symlink():
+                        continue
+                    rel = path.relative_to(directory)
+                    arcname = sanitize_arcname(Path(safe_root, *rel.parts))
+                    if path.is_dir():
+                        continue
+                    if not path.is_file():
+                        continue
+                    if arcname in seen_arcnames:
+                        raise ValueError(f"Duplicate sanitized TAR arcname: {arcname}")
+                    seen_arcnames.add(arcname)
+                    tar.add(path, arcname=arcname, recursive=False)
+            self._validate_tar(tmp_path)
+            os.replace(tmp_path, tar_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def _capture_screenshots(self, directory: Path) -> list[Path]:
+        dng_files = sorted(
+            path
+            for path in directory.rglob("*")
+            if not path.is_symlink() and path.is_file() and path.suffix.lower() == ".dng"
+        )
         if not dng_files:
-            self.progress.emit(f"No DNG files found directly in {directory.name}; skipped screenshots.")
+            self.progress.emit(f"No DNG files found in {directory.name}; skipped screenshots.")
             return []
 
         first = dng_files[0]
         second = dng_files[min(len(dng_files) - 1, len(dng_files) // 2)]
         chosen_files = [first, second]
-        screenshots: List[Path] = []
+        screenshots: list[Path] = []
         output_dir = directory.parent
 
         for index, dng_file in enumerate(chosen_files, start=1):
-            screenshot_name = f"{dng_file.stem}_{SCREENSHOT_SUFFIXES[index - 1]}.jpg"
+            safe_stem = sanitize_ltfs_component(dng_file.stem)
+            screenshot_name = f"{safe_stem}_{SCREENSHOT_SUFFIXES[index - 1]}.jpg"
             screenshot_path = output_dir / screenshot_name
             self._save_dng_preview(dng_file, screenshot_path)
             screenshots.append(screenshot_path)
@@ -150,8 +215,16 @@ class TarPackager(QObject):
             for member in tar:
                 if member.isdir():
                     continue
+                if member.issym() or member.islnk():
+                    raise ValueError(f"Tar archive must not contain links: {member.name}")
                 if len(member.name) > MAX_PATH_LENGTH:
                     raise ValueError(f"Tar member exceeds path length: {member.name}")
+                for part in member.name.split("/"):
+                    if part != part.strip() or any(
+                        char in FORBIDDEN_CHARS or ord(char) < 32 or ord(char) == 127
+                        for char in part
+                    ):
+                        raise ValueError(f"Tar member has unsafe LTFS path: {member.name}")
 
 
 class MainWindow(QWidget):
@@ -238,7 +311,7 @@ class MainWindow(QWidget):
         self.pack_thread.start()
         self.log.append("Started packing...")
 
-    def _on_completed(self, results: List[PackResult]) -> None:
+    def _on_completed(self, results: list[PackResult]) -> None:
         tar_lines = [f"Created {result.tar_path}" for result in results]
         screenshot_lines = [
             f"Saved screenshots: {', '.join(str(path) for path in result.screenshots)}"
@@ -262,6 +335,13 @@ class MainWindow(QWidget):
         if self.pack_thread:
             self.pack_thread.deleteLater()
             self.pack_thread = None
+
+    def closeEvent(self, event) -> None:
+        if self.pack_thread is not None and self.pack_thread.isRunning():
+            self.pack_thread.requestInterruption()
+            self.pack_thread.quit()
+            self.pack_thread.wait()
+        super().closeEvent(event)
 
 
 def main() -> None:
